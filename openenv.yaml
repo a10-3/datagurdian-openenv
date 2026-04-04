@@ -1,0 +1,84 @@
+name: datagurdian-openenv
+version: "1.0.0"
+description: >
+  DataGuardian is a real-world data quality checking OpenEnv environment.
+  An AI agent acts as a senior data engineer, inspecting messy datasets
+  cell by cell and deciding the correct action: detect issues (nulls,
+  type errors, duplicates, outliers, format errors) and apply fixes
+  (impute, standardize, clip, remove). Simulates a task that data teams
+  perform daily across every industry.
+
+author: Akansha10
+tags:
+  - openenv
+  - data-quality
+  - data-engineering
+  - real-world
+  - nlp
+  - tabular
+
+observation_space:
+  type: object
+  fields:
+    current_cell:
+      type: object
+      fields:
+        column: string
+        row_index: integer
+        value: any
+        expected_type: string
+        issue_type: string_or_null
+    dataset_name: string
+    total_rows: integer
+    total_columns: integer
+    issues_found_so_far: integer
+    issues_fixed_so_far: integer
+    step_number: integer
+    progress: float
+
+action_space:
+  type: string
+  enum:
+    - flag_null
+    - flag_type_error
+    - flag_duplicate
+    - flag_outlier
+    - flag_format_error
+    - fix_impute_mean
+    - fix_impute_mode
+    - fix_standardize_format
+    - fix_remove_duplicate
+    - fix_clip_outlier
+    - mark_clean
+
+reward:
+  type: float
+  range: [0.0, 1.0]
+  description: >
+    1.0 for perfect action. 0.3–0.6 for partially correct actions.
+    0.0 for wrong or missed issues. Partial credit ensures dense reward signal.
+
+tasks:
+  - id: 1
+    name: Issue Detection
+    difficulty: easy
+    rows: 4
+    description: Flag nulls, type errors, duplicates in obvious cases
+
+  - id: 2
+    name: Detect and Fix
+    difficulty: medium
+    rows: 6
+    description: Detect issues AND apply the correct fix strategy
+
+  - id: 3
+    name: Full Pipeline Audit
+    difficulty: hard
+    rows: 12
+    description: Full audit across all issue types, requires near-perfect accuracy
+
+entry_point: server.py
+reset_endpoint: /reset
+step_endpoint: /step
+state_endpoint: /state
+huggingface_space: Akansha10/datagurdian-openenv
