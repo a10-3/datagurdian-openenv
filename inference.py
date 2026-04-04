@@ -1,19 +1,25 @@
 """
 DataGuardian — Baseline Inference Script
 Uses OpenAI-compatible client with chain-of-thought reasoning.
+Runs AGAINST the live deployed environment via HTTP.
 Emits strict [START] [STEP] [END] JSON logs as required.
 """
 
 import os
 import json
+import requests
 from openai import OpenAI
-from env import DataGuardianEnv, Action
-from tasks import TASKS
 
 # ── Environment variables (mandatory) ────────────────────────
 API_BASE_URL = os.environ.get("API_BASE_URL", "https://api.openai.com/v1")
 MODEL_NAME   = os.environ.get("MODEL_NAME",   "gpt-4o-mini")
-HF_TOKEN     = os.environ.get("HF_TOKEN",     "")
+HF_TOKEN     = os.environ.get("HF_TOKEN")  # No default — required
+
+# ── Space URL (where your env is deployed) ───────────────────
+SPACE_URL = os.environ.get(
+    "SPACE_URL",
+    "https://akansha10-datagurdian-openenv.hf.space"
+).rstrip("/")
 
 client = OpenAI(
     base_url=API_BASE_URL,
@@ -32,16 +38,16 @@ Your job is to inspect data cells one by one and decide the correct action.
 
 Available actions:
 - flag_null            : cell value is missing/None
-- flag_type_error      : value is wrong data type (e.g. string where integer expected)
+- flag_type_error      : value is wrong data type
 - flag_duplicate       : this row is a duplicate of another row
-- flag_outlier         : value is statistically extreme / impossible
-- flag_format_error    : value has wrong format (e.g. bad email, wrong date format)
-- fix_impute_mean      : fill null numeric value with column mean
-- fix_impute_mode      : fill null categorical/string value with most common value
-- fix_standardize_format: reformat value to standard format
-- fix_remove_duplicate : mark row for removal as it's a duplicate
-- fix_clip_outlier     : clip extreme numeric value to a reasonable bound
-- mark_clean           : cell has no issues, it is fine
+- flag_outlier         : value is statistically extreme/impossible
+- flag_format_error    : bad format (email, date, etc.)
+- fix_impute_mean      : fill null numeric with column mean
+- fix_impute_mode      : fill null string with most common value
+- fix_standardize_format: reformat to standard format
+- fix_remove_duplicate : mark row for removal
+- fix_clip_outlier     : clip extreme value to valid range
+- mark_clean           : cell has no issues
 
 Think step by step, then output ONLY a JSON object like:
 {"decision": "flag_null", "confidence": 0.95}
@@ -49,13 +55,14 @@ Think step by step, then output ONLY a JSON object like:
 No explanation outside the JSON."""
 
 
-def llm_agent(obs) -> Action:
-    cell = obs.current_cell
-    user_msg = f"""Dataset: {obs.dataset_name}
-Column: {cell.column}  (expected type: {cell.expected_type})
-Row index: {cell.row_index}
-Value: {repr(cell.value)}
-Task context: Step {obs.step_number}/{obs.total_rows * obs.total_columns} | Issues found so far: {obs.issues_found_so_far}
+def call_llm(obs: dict) -> dict:
+    """Send observation to LLM, get back action decision."""
+    cell = obs.get("current_cell", {})
+    user_msg = f"""Dataset: {obs.get('dataset_name', 'unknown')}
+Column: {cell.get('column')}  (expected type: {cell.get('expected_type')})
+Row index: {cell.get('row_index')}
+Value: {repr(cell.get('value'))}
+Step: {obs.get('step_number')} | Issues found so far: {obs.get('issues_found_so_far')}
 
 What is the correct action for this cell?"""
 
@@ -70,7 +77,6 @@ What is the correct action for this cell?"""
             temperature=0,
         )
         raw = response.choices[0].message.content.strip()
-        # Strip markdown fences if model adds them
         raw = raw.replace("```json", "").replace("```", "").strip()
         parsed = json.loads(raw)
         decision = parsed.get("decision", "mark_clean")
@@ -81,21 +87,33 @@ What is the correct action for this cell?"""
         decision = "mark_clean"
         confidence = 0.0
 
-    return Action(decision=decision, confidence=confidence)
+    return {"decision": decision, "confidence": confidence}
+
+
+TASKS = [
+    {"id": 1, "name": "Issue Detection",     "difficulty": "easy"},
+    {"id": 2, "name": "Detect & Fix",        "difficulty": "medium"},
+    {"id": 3, "name": "Full Pipeline Audit", "difficulty": "hard"},
+]
 
 
 def run_inference():
     all_results = []
 
     for task in TASKS:
-        task_id   = task["id"]
-        task_name = task["name"]
+        task_id    = task["id"]
+        task_name  = task["name"]
         difficulty = task["difficulty"]
 
-        env = DataGuardianEnv(task_id=task_id)
-        obs = env.reset()
+        # ── Reset environment via HTTP ────────────────────────
+        reset_resp = requests.post(
+            f"{SPACE_URL}/reset",
+            json={"task_id": task_id},
+            timeout=30
+        )
+        obs = reset_resp.json()
 
-        # ── [START] ──────────────────────────────────────────
+        # ── [START] log ───────────────────────────────────────
         print(json.dumps({
             "type":       "START",
             "task_id":    task_id,
@@ -107,34 +125,51 @@ def run_inference():
         total_reward = 0.0
 
         while True:
-            action = llm_agent(obs)
-            prev_obs = obs
-            obs, reward, done, info = env.step(action)
-            total_reward += reward.value
+            # LLM decides action
+            action = call_llm(obs)
 
-            # ── [STEP] ───────────────────────────────────────
+            # Send action to environment via HTTP
+            step_resp = requests.post(
+                f"{SPACE_URL}/step",
+                json={
+                    "task_id":    task_id,
+                    "decision":   action["decision"],
+                    "confidence": action["confidence"],
+                },
+                timeout=30
+            )
+            result = step_resp.json()
+
+            reward = result["reward"]["value"]
+            reason = result["reward"]["reason"]
+            done   = result["done"]
+            total_reward += reward
+
+            # ── [STEP] log ────────────────────────────────────
             print(json.dumps({
                 "type":             "STEP",
                 "task_id":          task_id,
                 "step":             step_num,
-                "column":           prev_obs.current_cell.column,
-                "row_index":        prev_obs.current_cell.row_index,
-                "value":            str(prev_obs.current_cell.value),
-                "action":           action.decision,
-                "confidence":       action.confidence,
-                "reward":           reward.value,
-                "reason":           reward.reason,
+                "column":           obs.get("current_cell", {}).get("column"),
+                "row_index":        obs.get("current_cell", {}).get("row_index"),
+                "value":            str(obs.get("current_cell", {}).get("value")),
+                "action":           action["decision"],
+                "confidence":       action["confidence"],
+                "reward":           reward,
+                "reason":           reason,
                 "cumulative_score": round(total_reward / (step_num + 1), 4),
             }))
 
             step_num += 1
+            obs = result["observation"]
+
             if done:
                 break
 
         final_score = round(total_reward / step_num, 4) if step_num else 0.0
         all_results.append({"task_id": task_id, "score": final_score})
 
-        # ── [END] ────────────────────────────────────────────
+        # ── [END] log ─────────────────────────────────────────
         print(json.dumps({
             "type":        "END",
             "task_id":     task_id,
@@ -146,7 +181,7 @@ def run_inference():
 
     avg = round(sum(r["score"] for r in all_results) / len(all_results), 4)
 
-    # ── Final summary END ────────────────────────────────────
+    # ── Final summary ─────────────────────────────────────────
     print(json.dumps({
         "type":          "END",
         "task_id":       "all",
