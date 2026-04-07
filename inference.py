@@ -1,12 +1,12 @@
 """
 DataGuardian — Baseline Inference Script
 Uses OpenAI-compatible client with chain-of-thought reasoning.
-Runs AGAINST the live deployed environment via HTTP.
-Emits strict [START] [STEP] [END] JSON logs as required.
+Emits [START]/[STEP]/[END] structured stdout logs as required.
 """
 
 import os
 import json
+import sys
 import requests
 from openai import OpenAI
 
@@ -15,7 +15,7 @@ API_BASE_URL = os.environ.get("API_BASE_URL", "https://api.openai.com/v1")
 MODEL_NAME   = os.environ.get("MODEL_NAME",   "gpt-4o-mini")
 HF_TOKEN     = os.environ.get("HF_TOKEN")  # No default — required
 
-# ── Space URL (where your env is deployed) ───────────────────
+# ── Space URL ─────────────────────────────────────────────────
 SPACE_URL = os.environ.get(
     "SPACE_URL",
     "https://akansha10-datagurdian-openenv.hf.space"
@@ -41,7 +41,7 @@ Available actions:
 - flag_type_error      : value is wrong data type
 - flag_duplicate       : this row is a duplicate of another row
 - flag_outlier         : value is statistically extreme/impossible
-- flag_format_error    : bad format (email, date, etc.)
+- flag_format_error    : bad format (email, phone, date, etc.)
 - fix_impute_mean      : fill null numeric with column mean
 - fix_impute_mode      : fill null string with most common value
 - fix_standardize_format: reformat to standard format
@@ -49,7 +49,7 @@ Available actions:
 - fix_clip_outlier     : clip extreme value to valid range
 - mark_clean           : cell has no issues
 
-Think step by step, then output ONLY a JSON object like:
+Output ONLY a JSON object like:
 {"decision": "flag_null", "confidence": 0.95}
 
 No explanation outside the JSON."""
@@ -105,21 +105,20 @@ def run_inference():
         task_name  = task["name"]
         difficulty = task["difficulty"]
 
-        # ── Reset environment via HTTP ────────────────────────
-        reset_resp = requests.post(
-            f"{SPACE_URL}/reset",
-            json={"task_id": task_id},
-            timeout=30
-        )
-        obs = reset_resp.json()
+        # Reset environment via HTTP
+        try:
+            reset_resp = requests.post(
+                f"{SPACE_URL}/reset",
+                json={"task_id": task_id},
+                timeout=30
+            )
+            obs = reset_resp.json()
+        except Exception as e:
+            print(f"[START] task={task_name} error=failed_to_reset", flush=True)
+            continue
 
-        # ── [START] log ───────────────────────────────────────
-        print(json.dumps({
-            "type":       "START",
-            "task_id":    task_id,
-            "task_name":  task_name,
-            "difficulty": difficulty,
-        }))
+        # ── [START] — required format ─────────────────────────
+        print(f"[START] task={task_name}", flush=True)
 
         step_num     = 0
         total_reward = 0.0
@@ -129,36 +128,30 @@ def run_inference():
             action = call_llm(obs)
 
             # Send action to environment via HTTP
-            step_resp = requests.post(
-                f"{SPACE_URL}/step",
-                json={
-                    "task_id":    task_id,
-                    "decision":   action["decision"],
-                    "confidence": action["confidence"],
-                },
-                timeout=30
-            )
-            result = step_resp.json()
+            try:
+                step_resp = requests.post(
+                    f"{SPACE_URL}/step",
+                    json={
+                        "task_id":    task_id,
+                        "decision":   action["decision"],
+                        "confidence": action["confidence"],
+                    },
+                    timeout=30
+                )
+                result = step_resp.json()
+            except Exception:
+                break
 
             reward = result["reward"]["value"]
-            reason = result["reward"]["reason"]
             done   = result["done"]
             total_reward += reward
 
-            # ── [STEP] log ────────────────────────────────────
-            print(json.dumps({
-                "type":             "STEP",
-                "task_id":          task_id,
-                "step":             step_num,
-                "column":           obs.get("current_cell", {}).get("column"),
-                "row_index":        obs.get("current_cell", {}).get("row_index"),
-                "value":            str(obs.get("current_cell", {}).get("value")),
-                "action":           action["decision"],
-                "confidence":       action["confidence"],
-                "reward":           reward,
-                "reason":           reason,
-                "cumulative_score": round(total_reward / (step_num + 1), 4),
-            }))
+            # ── [STEP] — required format ──────────────────────
+            print(
+                f"[STEP] step={step_num} "
+                f"reward={reward}",
+                flush=True
+            )
 
             step_num += 1
             obs = result["observation"]
@@ -169,25 +162,18 @@ def run_inference():
         final_score = round(total_reward / step_num, 4) if step_num else 0.0
         all_results.append({"task_id": task_id, "score": final_score})
 
-        # ── [END] log ─────────────────────────────────────────
-        print(json.dumps({
-            "type":        "END",
-            "task_id":     task_id,
-            "task_name":   task_name,
-            "difficulty":  difficulty,
-            "final_score": final_score,
-            "steps_taken": step_num,
-        }))
+        # ── [END] — required format ───────────────────────────
+        print(
+            f"[END] task={task_name} "
+            f"score={final_score} "
+            f"steps={step_num}",
+            flush=True
+        )
 
-    avg = round(sum(r["score"] for r in all_results) / len(all_results), 4)
+    avg = round(sum(r["score"] for r in all_results) / len(all_results), 4) if all_results else 0.0
 
-    # ── Final summary ─────────────────────────────────────────
-    print(json.dumps({
-        "type":          "END",
-        "task_id":       "all",
-        "results":       all_results,
-        "average_score": avg,
-    }))
+    # Final summary END
+    print(f"[END] task=all score={avg} steps=0", flush=True)
 
 
 if __name__ == "__main__":
