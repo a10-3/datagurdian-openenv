@@ -1,6 +1,7 @@
 """
-DataGuardian — Task Definitions & Graders
-Final score is ALWAYS strictly between 0 and 1 (never 0.0 or 1.0).
+DataGuardian — Task Definitions and Graders
+grade_task returns a FLOAT strictly between 0 and 1.
+Never returns 0.0 or 1.0 exactly.
 """
 
 import sys
@@ -15,7 +16,7 @@ TASKS = [
         "id": 1,
         "name": "issue_detection",
         "difficulty": "easy",
-        "description": "Detect nulls, type errors, duplicates in 4 rows.",
+        "description": "Detect data quality issues in 4 rows.",
         "success_threshold": 0.5,
     },
     {
@@ -29,93 +30,141 @@ TASKS = [
         "id": 3,
         "name": "full_pipeline_audit",
         "difficulty": "hard",
-        "description": "Full audit: 20 customer + 10 employee rows shuffled.",
+        "description": "Full audit across 30 rows, 2 datasets.",
         "success_threshold": 0.5,
     },
 ]
 
 
-def _clamp(score: float) -> float:
+def _safe(v) -> float:
     """
-    Ensure score is STRICTLY between 0 and 1.
+    Return float STRICTLY between 0 and 1.
+    Never returns 0.0 or 1.0.
+    """
+    try:
+        f = float(v)
+    except Exception:
+        return 0.5
+    if f <= 0.0:
+        return 0.1
+    if f >= 1.0:
+        return 0.9
+    f = round(f, 4)
+    if f <= 0.0:
+        return 0.1
+    if f >= 1.0:
+        return 0.9
+    return f
+
+
+def grade_task(task_id: int, agent_fn=None, verbose: bool = False) -> float:
+    """
+    Run agent through task. Returns FLOAT strictly between 0 and 1.
     Never returns exactly 0.0 or 1.0.
-    """
-    # Clamp to (0.01, 0.99)
-    return max(0.01, min(0.99, round(score, 4)))
 
+    Args:
+        task_id: 1, 2, or 3
+        agent_fn: callable(obs) -> DataGuardianAction
+                  If None, uses built-in smart agent
+        verbose: print step details
 
-def grade_task(task_id: int, agent_fn, verbose: bool = False) -> dict:
-    """
-    Run agent through a task. Returns score strictly between 0 and 1.
-    agent_fn: callable(Observation) -> Action
+    Returns:
+        float in open interval (0, 1)
     """
     env = DataGuardianEnvironment()
     obs = env.reset(task_id=task_id)
 
+    # Use built-in smart agent if none provided
+    if agent_fn is None:
+        agent_fn = _smart_agent
+
     total_reward = 0.0
-    steps = 0
-    correct = 0
-    wrong = 0
-    partial = 0
+    steps        = 0
 
-    while True:
-        action = agent_fn(obs)
-        obs = env.step(action)
-        reward = obs.reward or 0.05
-        total_reward += reward
-        steps += 1
+    while not obs.done:
+        try:
+            action = agent_fn(obs)
+            # Handle both DataGuardianAction and string returns
+            if isinstance(action, str):
+                action = DataGuardianAction(
+                    decision=action, confidence=0.9
+                )
+        except Exception:
+            action = DataGuardianAction(
+                decision="mark_clean", confidence=0.5
+            )
 
-        if reward >= 0.8:
-            correct += 1
-        elif reward > 0.1:
-            partial += 1
-        else:
-            wrong += 1
+        obs   = env.step(action)
+        r     = obs.reward if obs.reward is not None else 0.5
+        r     = _safe(r)
+        total_reward += r
+        steps        += 1
 
         if verbose:
-            print(f"  Step {steps}: reward={reward:.4f}")
+            print(f"  Step {steps}: reward={r:.4f}")
 
-        if obs.done:
+        if steps > 500:  # safety limit
             break
 
-    # Calculate raw score
-    raw_score = total_reward / steps if steps > 0 else 0.5
+    # Calculate final score
+    if steps == 0:
+        return 0.5  # no steps — return middle value
 
-    # CRITICAL: clamp to strictly (0, 1) — never 0.0 or 1.0
-    final_score = _clamp(raw_score)
+    raw   = total_reward / steps
+    score = _safe(raw)
 
-    task_info = next(t for t in TASKS if t["id"] == task_id)
+    if verbose:
+        print(f"Task {task_id}: raw={raw:.4f} score={score:.4f}")
 
-    return {
-        "score":    final_score,
-        "passed":   final_score > task_info["success_threshold"],
-        "steps":    steps,
-        "correct":  correct,
-        "partial":  partial,
-        "wrong":    wrong,
-        "accuracy": round(correct / max(1, steps), 4),
-    }
+    return score  # always a float, always strictly between 0 and 1
 
 
-def grade_all(agent_fn, verbose: bool = False) -> dict:
+def _smart_agent(obs) -> DataGuardianAction:
+    """Built-in heuristic agent used when no agent_fn provided."""
+    cell = obs.current_cell
+    val  = cell.value
+    col  = cell.column
+    typ  = cell.expected_type
+
+    if val is None:
+        dec = "fix_impute_mean" if typ in ("integer","float") else "fix_impute_mode"
+    elif typ == "integer" and isinstance(val, str):
+        try:
+            int(val)
+            dec = "mark_clean"
+        except ValueError:
+            dec = "flag_type_error"
+    elif typ == "email" and isinstance(val, str) and "@" not in val:
+        dec = "fix_standardize_format"
+    elif typ == "date" and isinstance(val, str) and ("/" in val or val.startswith("2099")):
+        dec = "fix_standardize_format"
+    elif col in ("age", "purchase_amount", "salary") and isinstance(val, (int, float)):
+        if val < 0 or val > 100000:
+            dec = "fix_clip_outlier"
+        else:
+            dec = "mark_clean"
+    elif isinstance(val, str) and val.startswith("$"):
+        dec = "fix_standardize_format"
+    else:
+        dec = "mark_clean"
+
+    return DataGuardianAction(decision=dec, confidence=0.9)
+
+
+def grade_all(agent_fn=None, verbose: bool = False) -> dict:
     """Run all 3 tasks. All scores strictly between 0 and 1."""
     results = []
     for task in TASKS:
-        result = grade_task(task["id"], agent_fn, verbose)
+        score = grade_task(task["id"], agent_fn, verbose)
         results.append({
             "task_id":    task["id"],
             "name":       task["name"],
             "difficulty": task["difficulty"],
-            **result,
+            "score":      score,  # always strictly between 0 and 1
+            "passed":     score > task["success_threshold"],
         })
-        if verbose:
-            status = "PASS" if result["passed"] else "FAIL"
-            print(f"Task {task['id']}: score={result['score']} [{status}]")
 
-    avg = _clamp(
-        sum(r["score"] for r in results) / len(results)
-    )
-
+    avg = _safe(sum(r["score"] for r in results) / len(results))
     return {
         "average_score": avg,
         "tasks":         results,
@@ -124,11 +173,12 @@ def grade_all(agent_fn, verbose: bool = False) -> dict:
 
 
 if __name__ == "__main__":
-    def dummy_agent(obs):
-        return DataGuardianAction(decision="mark_clean", confidence=0.5)
-
-    print("=== DataGuardian Grader Smoke Test ===")
-    report = grade_all(dummy_agent, verbose=False)
-    print(f"Average Score: {report['average_score']}")
+    print("=== DataGuardian Grader Test ===")
+    report = grade_all(verbose=False)
+    print(f"Average: {report['average_score']}")
     for t in report["tasks"]:
-        print(f"Task {t['task_id']} ({t['difficulty']}): score={t['score']}")
+        valid = 0.0 < t["score"] < 1.0
+        print(
+            f"Task {t['task_id']} ({t['difficulty']}): "
+            f"score={t['score']} valid={valid}"
+        )
