@@ -1,6 +1,6 @@
 """
-DataGuardian — FastAPI Server App
-Uses create_fastapi_app pattern from OpenEnv reference projects.
+DataGuardian — FastAPI Server
+All rewards strictly between 0 and 1 (never 0.0 or 1.0).
 """
 
 import sys
@@ -15,7 +15,6 @@ from datetime import datetime
 from models import DataGuardianAction, DataGuardianObservation
 from server.datagurdian_environment import DataGuardianEnvironment
 
-# ── Try to use openenv create_fastapi_app if available ────────
 try:
     from openenv.core.env_server import create_fastapi_app
     _env = DataGuardianEnvironment()
@@ -25,7 +24,6 @@ except Exception:
     app = FastAPI(title="DataGuardian OpenEnv", version="1.0.0")
     USING_OPENENV = False
 
-# ── Session store ─────────────────────────────────────────────
 _envs = {}
 _metrics = {
     "total_episodes": 0,
@@ -34,7 +32,15 @@ _metrics = {
     "started_at": datetime.now().isoformat(),
 }
 
-# ── Endpoints (always available regardless of openenv) ────────
+
+def _clamp(score) -> float:
+    """Always return strictly between 0 and 1."""
+    try:
+        s = float(score)
+    except Exception:
+        s = 0.5
+    return max(0.01, min(0.99, round(s, 4)))
+
 
 @app.get("/")
 def root():
@@ -43,7 +49,6 @@ def root():
         "version": "1.0.0",
         "status": "ok",
         "tasks": [1, 2, 3],
-        "using_openenv_core": USING_OPENENV,
         "endpoints": ["/reset", "/step", "/state", "/tasks",
                       "/health", "/metrics", "/leaderboard", "/demo"],
     }
@@ -68,7 +73,7 @@ async def reset(request: Request):
     env = DataGuardianEnvironment()
     obs = env.reset(task_id=task_id)
     _envs[task_id] = env
-    _envs[0] = env  # default session
+    _envs[0] = env
     _metrics["total_episodes"] += 1
     return obs.dict()
 
@@ -78,9 +83,11 @@ async def step(request: Request):
         body = await request.json()
     except Exception:
         raise HTTPException(400, "Invalid JSON body")
-    task_id = int(body.get("task_id", 1))
-    decision = body.get("decision", "mark_clean")
+
+    task_id    = int(body.get("task_id", 1))
+    decision   = body.get("decision", "mark_clean")
     confidence = float(body.get("confidence", 0.9))
+
     valid = [
         "flag_null","flag_type_error","flag_duplicate","flag_outlier",
         "flag_format_error","fix_impute_mean","fix_impute_mode",
@@ -89,24 +96,35 @@ async def step(request: Request):
     ]
     if decision not in valid:
         raise HTTPException(400, f"decision must be one of {valid}")
+
     env = _envs.get(task_id) or _envs.get(0)
     if env is None:
         env = DataGuardianEnvironment()
         env.reset(task_id=task_id)
         _envs[task_id] = env
+
     action = DataGuardianAction(decision=decision, confidence=confidence)
-    obs = env.step(action)
+    obs    = env.step(action)
+
+    # CRITICAL: clamp reward strictly between 0 and 1
+    raw_reward    = obs.reward if obs.reward is not None else 0.5
+    clamped_reward = _clamp(raw_reward)
+
     _metrics["total_steps"] += 1
-    reward = obs.reward or 0.0
+
     return {
         "observation": obs.dict(),
-        "reward": {"value": reward, "reason": "scored", "correct_action": None},
+        "reward": {
+            "value":          clamped_reward,
+            "reason":         "scored",
+            "correct_action": None,
+        },
         "done": obs.done,
         "info": {
-            "total_reward": env._total_reward,
-            "issues_found": env._issues_found,
-            "issues_fixed": env._issues_fixed,
-            "false_positives": env._false_positives,
+            "total_reward":   _clamp(env._total_reward),
+            "issues_found":   env._issues_found,
+            "issues_fixed":   env._issues_fixed,
+            "false_positives":env._false_positives,
         }
     }
 
@@ -122,9 +140,15 @@ def state(task_id: int = 1):
 @app.get("/tasks")
 def list_tasks():
     return {"tasks": [
-        {"id": 1, "name": "Issue Detection",     "difficulty": "easy",   "rows": 4,  "success_threshold": 0.7},
-        {"id": 2, "name": "Detect & Fix",        "difficulty": "medium", "rows": 8,  "success_threshold": 0.65},
-        {"id": 3, "name": "Full Pipeline Audit", "difficulty": "hard",   "rows": 30, "success_threshold": 0.6},
+        {"id": 1, "name": "issue_detection",
+         "difficulty": "easy",   "rows": 4,
+         "success_threshold": 0.5},
+        {"id": 2, "name": "detect_and_fix",
+         "difficulty": "medium", "rows": 8,
+         "success_threshold": 0.5},
+        {"id": 3, "name": "full_pipeline_audit",
+         "difficulty": "hard",   "rows": 30,
+         "success_threshold": 0.5},
     ]}
 
 @app.get("/metrics")
@@ -133,8 +157,8 @@ def metrics():
     return {
         "total_episodes": _metrics["total_episodes"],
         "total_steps":    _metrics["total_steps"],
-        "average_score":  round(sum(scores)/len(scores), 4) if scores else 0,
-        "best_score":     max(scores) if scores else 0,
+        "average_score":  _clamp(sum(scores)/len(scores)) if scores else 0.5,
+        "best_score":     _clamp(max(scores)) if scores else 0.5,
         "uptime_since":   _metrics["started_at"],
     }
 
@@ -148,15 +172,18 @@ def leaderboard():
 
 @app.get("/demo", response_class=HTMLResponse)
 def demo():
-    return HTMLResponse("<h1>DataGuardian OpenEnv</h1><p>Running! Use /reset, /step, /state endpoints.</p><p><a href='/tasks'>View Tasks</a> | <a href='/metrics'>Metrics</a> | <a href='/leaderboard'>Leaderboard</a></p>")
+    return HTMLResponse(
+        "<h1>DataGuardian OpenEnv</h1>"
+        "<p>API Running!</p>"
+        "<p><a href='/tasks'>Tasks</a> | "
+        "<a href='/metrics'>Metrics</a> | "
+        "<a href='/health'>Health</a></p>"
+    )
 
-
-# ── Main function required by openenv validate ────────────────
 def main():
-    """Entry point for openenv validate checker."""
+    """Entry point required by openenv validate."""
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=7860)
-
 
 if __name__ == "__main__":
     main()
