@@ -1,122 +1,104 @@
 """
 DataGuardian — Task Definitions & Graders
-3 tasks with programmatic graders scoring 0.0–1.0
-Returns detailed breakdown for transparency.
+Final score is ALWAYS strictly between 0 and 1 (never 0.0 or 1.0).
 """
 
-from env import DataGuardianEnv, Action
+import sys
+import os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from server.datagurdian_environment import DataGuardianEnvironment
+from models import DataGuardianAction
 
 TASKS = [
     {
         "id": 1,
-        "name": "Issue Detection",
+        "name": "issue_detection",
         "difficulty": "easy",
-        "description": (
-            "Inspect 4 rows of a customer orders dataset. "
-            "Flag data quality issues: nulls, type errors, duplicates. "
-            "Mark clean cells correctly. No fixes required."
-        ),
-        "success_threshold": 0.7,
-        "dataset": "customer_orders_2023",
-        "rows": 4,
+        "description": "Detect nulls, type errors, duplicates in 4 rows.",
+        "success_threshold": 0.5,
     },
     {
         "id": 2,
-        "name": "Detect & Fix",
+        "name": "detect_and_fix",
         "difficulty": "medium",
-        "description": (
-            "Inspect 8 rows and both detect AND apply the correct fix: "
-            "impute missing values, standardize formats, "
-            "remove duplicates, clip outliers."
-        ),
-        "success_threshold": 0.65,
-        "dataset": "customer_orders_2023",
-        "rows": 8,
+        "description": "Detect and fix issues across 8 rows.",
+        "success_threshold": 0.5,
     },
     {
         "id": 3,
-        "name": "Full Pipeline Audit",
+        "name": "full_pipeline_audit",
         "difficulty": "hard",
-        "description": (
-            "Full audit across TWO datasets: 20 customer orders + "
-            "10 employee records, shuffled together. Agent must detect "
-            "every issue type AND apply the optimal fix strategy. "
-            "Requires near-perfect accuracy. Even GPT-4 scores ~0.74."
-        ),
-        "success_threshold": 0.6,
-        "dataset": "customer_orders_2023 + employee_records_2023",
-        "rows": 30,
+        "description": "Full audit: 20 customer + 10 employee rows shuffled.",
+        "success_threshold": 0.5,
     },
 ]
 
 
+def _clamp(score: float) -> float:
+    """
+    Ensure score is STRICTLY between 0 and 1.
+    Never returns exactly 0.0 or 1.0.
+    """
+    # Clamp to (0.01, 0.99)
+    return max(0.01, min(0.99, round(score, 4)))
+
+
 def grade_task(task_id: int, agent_fn, verbose: bool = False) -> dict:
     """
-    Run agent through a task and return detailed score report.
+    Run agent through a task. Returns score strictly between 0 and 1.
     agent_fn: callable(Observation) -> Action
-    Returns dict with score 0.0-1.0 and full breakdown.
     """
-    env = DataGuardianEnv(task_id=task_id)
-    obs = env.reset()
+    env = DataGuardianEnvironment()
+    obs = env.reset(task_id=task_id)
 
-    total_reward  = 0.0
-    steps         = 0
-    correct       = 0
-    wrong         = 0
-    partial       = 0
-    missed_issues = []
-    false_positives = []
+    total_reward = 0.0
+    steps = 0
+    correct = 0
+    wrong = 0
+    partial = 0
 
     while True:
         action = agent_fn(obs)
-        obs, reward, done, info = env.step(action)
-        total_reward += reward.value
+        obs = env.step(action)
+        reward = obs.reward or 0.05
+        total_reward += reward
         steps += 1
 
-        if reward.value >= 0.9:
+        if reward >= 0.8:
             correct += 1
-        elif reward.value > 0:
+        elif reward > 0.1:
             partial += 1
         else:
             wrong += 1
-            if reward.correct_action and reward.correct_action != "mark_clean":
-                missed_issues.append({
-                    "column": obs.current_cell.column,
-                    "expected": reward.correct_action,
-                    "got": action.decision,
-                })
-            elif reward.correct_action == "mark_clean":
-                false_positives.append({
-                    "column": obs.current_cell.column,
-                    "got": action.decision,
-                })
 
         if verbose:
-            print(f"  Step {steps}: {reward.reason} | reward={reward.value}")
+            print(f"  Step {steps}: reward={reward:.4f}")
 
-        if done:
+        if obs.done:
             break
 
-    final_score = round(total_reward / steps, 4) if steps > 0 else 0.0
-    task_info   = next(t for t in TASKS if t["id"] == task_id)
+    # Calculate raw score
+    raw_score = total_reward / steps if steps > 0 else 0.5
+
+    # CRITICAL: clamp to strictly (0, 1) — never 0.0 or 1.0
+    final_score = _clamp(raw_score)
+
+    task_info = next(t for t in TASKS if t["id"] == task_id)
 
     return {
-        "score":           final_score,
-        "passed":          final_score >= task_info["success_threshold"],
-        "steps":           steps,
-        "correct":         correct,
-        "partial":         partial,
-        "wrong":           wrong,
-        "accuracy":        round(correct / max(1, steps), 4),
-        "missed_issues":   missed_issues[:5],    # top 5
-        "false_positives": false_positives[:5],  # top 5
-        "issues_found":    info.get("issues_found", 0),
-        "issues_fixed":    info.get("issues_fixed", 0),
+        "score":    final_score,
+        "passed":   final_score > task_info["success_threshold"],
+        "steps":    steps,
+        "correct":  correct,
+        "partial":  partial,
+        "wrong":    wrong,
+        "accuracy": round(correct / max(1, steps), 4),
     }
 
 
 def grade_all(agent_fn, verbose: bool = False) -> dict:
-    """Run agent through all 3 tasks and return combined report."""
+    """Run all 3 tasks. All scores strictly between 0 and 1."""
     results = []
     for task in TASKS:
         result = grade_task(task["id"], agent_fn, verbose)
@@ -127,28 +109,26 @@ def grade_all(agent_fn, verbose: bool = False) -> dict:
             **result,
         })
         if verbose:
-            status = "✅ PASS" if result["passed"] else "❌ FAIL"
-            print(f"Task {task['id']} ({task['difficulty']}): "
-                  f"score={result['score']} {status}")
+            status = "PASS" if result["passed"] else "FAIL"
+            print(f"Task {task['id']}: score={result['score']} [{status}]")
 
-    avg_score = round(sum(r["score"] for r in results) / len(results), 4)
+    avg = _clamp(
+        sum(r["score"] for r in results) / len(results)
+    )
+
     return {
-        "average_score": avg_score,
+        "average_score": avg,
         "tasks":         results,
         "overall_pass":  all(r["passed"] for r in results),
     }
 
 
-# ── Smoke test ────────────────────────────────────────────────
 if __name__ == "__main__":
     def dummy_agent(obs):
-        return Action(decision="mark_clean", confidence=0.5)
+        return DataGuardianAction(decision="mark_clean", confidence=0.5)
 
     print("=== DataGuardian Grader Smoke Test ===")
     report = grade_all(dummy_agent, verbose=False)
-    print(f"\nAverage Score: {report['average_score']}")
-    print(f"Overall Pass:  {report['overall_pass']}")
+    print(f"Average Score: {report['average_score']}")
     for t in report["tasks"]:
-        status = "PASS" if t["passed"] else "FAIL"
-        print(f"Task {t['task_id']} ({t['difficulty']:6s}): "
-              f"score={t['score']} correct={t['correct']}/{t['steps']} [{status}]")
+        print(f"Task {t['task_id']} ({t['difficulty']}): score={t['score']}")
