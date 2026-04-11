@@ -149,3 +149,14 @@ def leaderboard():
 @app.get("/demo", response_class=HTMLResponse)
 def demo():
     return HTMLResponse("<h1>DataGuardian OpenEnv</h1><p>Running! Use /reset, /step, /state endpoints.</p><p><a href='/tasks'>View Tasks</a> | <a href='/metrics'>Metrics</a> | <a href='/leaderboard'>Leaderboard</a></p>")
+
+
+# ── Main function required by openenv validate ────────────────
+def main():
+    """Entry point for openenv validate checker."""
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=7860)
+
+
+if __name__ == "__main__":
+    main()
