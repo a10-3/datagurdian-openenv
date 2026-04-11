@@ -24,13 +24,13 @@ from models import (
 )
 
 # ── Reward constants — strictly between 0 and 1 ───────────────
-REWARD_PERFECT      = 0.95   # correct action (not 1.0)
-REWARD_CLOSE_FLAG   = 0.30   # right category wrong type
+REWARD_PERFECT      = 0.85   # correct action (not 1.0)
+REWARD_CLOSE_FLAG   = 0.35   # right category wrong type
 REWARD_DETECTED     = 0.50   # detected but needs fix
 REWARD_WRONG_FIX    = 0.40   # fix but wrong strategy
-REWARD_WRONG        = 0.05   # completely wrong (not 0.0)
-REWARD_CLEAN        = 0.95   # correctly marked clean (not 1.0)
-REWARD_FALSE_POS    = 0.05   # false positive (not 0.0)
+REWARD_WRONG        = 0.15   # completely wrong (not 0.0)
+REWARD_CLEAN        = 0.85   # correctly marked clean (not 1.0)
+REWARD_FALSE_POS    = 0.15   # false positive (not 0.0)
 
 # ─────────────────────────────────────────────────────────────
 # DATASET 1 — Customer Orders (20 rows)
