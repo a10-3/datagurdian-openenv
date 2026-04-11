@@ -1,77 +1,80 @@
 """
 DataGuardian — Baseline Inference Script
-Uses OpenAI-compatible client with chain-of-thought reasoning.
-Emits [START]/[STEP]/[END] structured stdout logs as required.
+Follows exact OpenEnv hackathon output specification.
+Output format: [START]/[STEP]/[END] to stdout with flush=True
 """
 
 import os
 import json
-import sys
 import requests
 from openai import OpenAI
 
-# ── Environment variables (mandatory) ────────────────────────
-API_BASE_URL = os.environ.get("API_BASE_URL", "https://api.openai.com/v1")
-MODEL_NAME   = os.environ.get("MODEL_NAME",   "gpt-4o-mini")
-HF_TOKEN     = os.environ.get("HF_TOKEN")  # No default — required
+# ── Environment variables ─────────────────────────────────────
+# API_BASE_URL and MODEL_NAME MUST have defaults per spec
+API_BASE_URL = os.getenv("API_BASE_URL", "https://api.openai.com/v1")
+MODEL_NAME   = os.getenv("MODEL_NAME",   "gpt-4.1-mini")
+HF_TOKEN     = os.getenv("HF_TOKEN")
 
-# ── Space URL ─────────────────────────────────────────────────
-SPACE_URL = os.environ.get(
+# HF_TOKEN is mandatory — raise error if missing per spec
+if HF_TOKEN is None:
+    raise ValueError("HF_TOKEN environment variable is required")
+
+# Space URL for HTTP calls to environment
+SPACE_URL = os.getenv(
     "SPACE_URL",
     "https://akansha10-datagurdian-openenv.hf.space"
 ).rstrip("/")
 
+# ── OpenAI client (mandatory per spec) ───────────────────────
 client = OpenAI(
     base_url=API_BASE_URL,
-    api_key=HF_TOKEN if HF_TOKEN else "dummy-key",
+    api_key=HF_TOKEN,
 )
 
 VALID_DECISIONS = [
     "flag_null", "flag_type_error", "flag_duplicate",
     "flag_outlier", "flag_format_error",
-    "fix_impute_mean", "fix_impute_mode", "fix_standardize_format",
-    "fix_remove_duplicate", "fix_clip_outlier", "mark_clean",
+    "fix_impute_mean", "fix_impute_mode",
+    "fix_standardize_format", "fix_remove_duplicate",
+    "fix_clip_outlier", "mark_clean",
 ]
 
 SYSTEM_PROMPT = """You are DataGuardian, an expert senior data engineer.
-Your job is to inspect data cells one by one and decide the correct action.
+Inspect the data cell described and choose the correct action.
 
 Available actions:
-- flag_null            : cell value is missing/None
-- flag_type_error      : value is wrong data type
-- flag_duplicate       : this row is a duplicate of another row
-- flag_outlier         : value is statistically extreme/impossible
-- flag_format_error    : bad format (email, phone, date, etc.)
-- fix_impute_mean      : fill null numeric with column mean
-- fix_impute_mode      : fill null string with most common value
-- fix_standardize_format: reformat to standard format
-- fix_remove_duplicate : mark row for removal
-- fix_clip_outlier     : clip extreme value to valid range
-- mark_clean           : cell has no issues
+- flag_null: value is missing/None
+- flag_type_error: value is wrong data type
+- flag_duplicate: this row is a duplicate
+- flag_outlier: value is extreme or impossible
+- flag_format_error: bad format (email, phone, date)
+- fix_impute_mean: fill null numeric with mean
+- fix_impute_mode: fill null string with mode
+- fix_standardize_format: reformat to standard
+- fix_remove_duplicate: mark for removal
+- fix_clip_outlier: clip to valid range
+- mark_clean: cell has no issues
 
-Output ONLY a JSON object like:
-{"decision": "flag_null", "confidence": 0.95}
-
-No explanation outside the JSON."""
+Respond ONLY with valid JSON: {"decision": "action_name", "confidence": 0.95}"""
 
 
-def call_llm(obs: dict) -> dict:
-    """Send observation to LLM, get back action decision."""
+def call_llm(obs: dict) -> str:
+    """Call LLM via OpenAI client. Returns action string."""
     cell = obs.get("current_cell", {})
-    user_msg = f"""Dataset: {obs.get('dataset_name', 'unknown')}
-Column: {cell.get('column')}  (expected type: {cell.get('expected_type')})
-Row index: {cell.get('row_index')}
-Value: {repr(cell.get('value'))}
-Step: {obs.get('step_number')} | Issues found so far: {obs.get('issues_found_so_far')}
-
-What is the correct action for this cell?"""
-
+    prompt = (
+        f"Dataset: {obs.get('dataset_name', 'unknown')}\n"
+        f"Column: {cell.get('column')} "
+        f"(expected type: {cell.get('expected_type')})\n"
+        f"Row index: {cell.get('row_index')}\n"
+        f"Value: {repr(cell.get('value'))}\n"
+        f"What is the correct action for this cell?"
+    )
     try:
         response = client.chat.completions.create(
             model=MODEL_NAME,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user",   "content": user_msg},
+                {"role": "user",   "content": prompt},
             ],
             max_tokens=60,
             temperature=0,
@@ -80,100 +83,122 @@ What is the correct action for this cell?"""
         raw = raw.replace("```json", "").replace("```", "").strip()
         parsed = json.loads(raw)
         decision = parsed.get("decision", "mark_clean")
-        confidence = float(parsed.get("confidence", 0.5))
         if decision not in VALID_DECISIONS:
             decision = "mark_clean"
+        return decision
     except Exception:
-        decision = "mark_clean"
-        confidence = 0.0
-
-    return {"decision": decision, "confidence": confidence}
+        return "mark_clean"
 
 
 TASKS = [
-    {"id": 1, "name": "Issue Detection",     "difficulty": "easy"},
-    {"id": 2, "name": "Detect & Fix",        "difficulty": "medium"},
-    {"id": 3, "name": "Full Pipeline Audit", "difficulty": "hard"},
+    {"id": 1, "name": "issue_detection",     "difficulty": "easy"},
+    {"id": 2, "name": "detect_and_fix",      "difficulty": "medium"},
+    {"id": 3, "name": "full_pipeline_audit", "difficulty": "hard"},
 ]
 
 
-def run_inference():
-    all_results = []
+def run_task(task: dict) -> float:
+    """
+    Run one full episode. Emits [START]/[STEP]/[END] logs to stdout.
+    Returns final score.
+    """
+    task_id   = task["id"]
+    task_name = task["name"]
+    rewards   = []
+    steps     = 0
+    obs       = {}
+    last_error = "null"
 
-    for task in TASKS:
-        task_id    = task["id"]
-        task_name  = task["name"]
-        difficulty = task["difficulty"]
+    # ── [START] ───────────────────────────────────────────────
+    print(
+        f"[START] task={task_name} "
+        f"env=datagurdian-openenv "
+        f"model={MODEL_NAME}",
+        flush=True
+    )
 
-        # Reset environment via HTTP
-        try:
-            reset_resp = requests.post(
-                f"{SPACE_URL}/reset",
-                json={"task_id": task_id},
-                timeout=30
-            )
-            obs = reset_resp.json()
-        except Exception as e:
-            print(f"[START] task={task_name} error=failed_to_reset", flush=True)
-            continue
-
-        # ── [START] — required format ─────────────────────────
-        print(f"[START] task={task_name}", flush=True)
-
-        step_num     = 0
-        total_reward = 0.0
-
-        while True:
-            # LLM decides action
-            action = call_llm(obs)
-
-            # Send action to environment via HTTP
-            try:
-                step_resp = requests.post(
-                    f"{SPACE_URL}/step",
-                    json={
-                        "task_id":    task_id,
-                        "decision":   action["decision"],
-                        "confidence": action["confidence"],
-                    },
-                    timeout=30
-                )
-                result = step_resp.json()
-            except Exception:
-                break
-
-            reward = result["reward"]["value"]
-            done   = result["done"]
-            total_reward += reward
-
-            # ── [STEP] — required format ──────────────────────
-            print(
-                f"[STEP] step={step_num} "
-                f"reward={reward}",
-                flush=True
-            )
-
-            step_num += 1
-            obs = result["observation"]
-
-            if done:
-                break
-
-        final_score = round(total_reward / step_num, 4) if step_num else 0.0
-        all_results.append({"task_id": task_id, "score": final_score})
-
-        # ── [END] — required format ───────────────────────────
+    # Reset environment via HTTP
+    try:
+        reset_resp = requests.post(
+            f"{SPACE_URL}/reset",
+            json={"task_id": task_id},
+            timeout=30,
+        )
+        obs = reset_resp.json()
+    except Exception as e:
+        last_error = str(e)[:50]
         print(
-            f"[END] task={task_name} "
-            f"score={final_score} "
-            f"steps={step_num}",
+            f"[END] success=false steps=0 rewards=",
+            flush=True
+        )
+        return 0.0
+
+    # ── Episode loop ──────────────────────────────────────────
+    while True:
+        # LLM decides action
+        action = call_llm(obs)
+
+        # Step environment via HTTP
+        try:
+            step_resp = requests.post(
+                f"{SPACE_URL}/step",
+                json={
+                    "task_id":    task_id,
+                    "decision":   action,
+                    "confidence": 0.9,
+                },
+                timeout=30,
+            )
+            result     = step_resp.json()
+            reward     = float(result.get("reward", {}).get("value", 0.0))
+            done       = bool(result.get("done", False))
+            last_error = "null"
+        except Exception as e:
+            reward     = 0.0
+            done       = True
+            last_error = str(e)[:50]
+            result     = {}
+
+        rewards.append(reward)
+        steps += 1
+        done_str = "true" if done else "false"
+
+        # ── [STEP] ────────────────────────────────────────────
+        print(
+            f"[STEP] step={steps} "
+            f"action={action} "
+            f"reward={reward:.2f} "
+            f"done={done_str} "
+            f"error={last_error}",
             flush=True
         )
 
-    avg = round(sum(r["score"] for r in all_results) / len(all_results), 4) if all_results else 0.0
+        obs = result.get("observation", obs)
 
-    # Final summary END
-    print(f"[END] task=all score={avg} steps=0", flush=True)
+        if done:
+            break
+
+    # Compute final score
+    final_score = sum(rewards) / len(rewards) if rewards else 0.0
+    success     = final_score >= 0.6
+    success_str = "true" if success else "false"
+    rewards_str = ",".join(f"{r:.2f}" for r in rewards)
+
+    # ── [END] ─────────────────────────────────────────────────
+    print(
+        f"[END] success={success_str} "
+        f"steps={steps} "
+        f"rewards={rewards_str}",
+        flush=True
+    )
+
+    return final_score
+
+
+def run_inference():
+    """Run all 3 tasks sequentially."""
+    for task in TASKS:
+        run_task(task)
 
 
 if __name__ == "__main__":
