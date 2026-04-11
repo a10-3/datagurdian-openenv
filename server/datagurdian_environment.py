@@ -1,30 +1,40 @@
 """
 DataGuardian — Core Environment
-Inherits from openenv.core.env_server.Environment as per OpenEnv spec.
+Scores strictly between 0 and 1 (not 0.0 or 1.0) per spec.
 """
 
 import uuid
 import random
-from typing import Optional, Any
+from typing import Optional
 
 try:
     from openenv.core.env_server import Environment
     OPENENV_AVAILABLE = True
 except ImportError:
-    # Fallback if openenv-core not installed
     OPENENV_AVAILABLE = False
     class Environment:
         def __init__(self): pass
+
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from models import (
     DataGuardianAction, DataGuardianObservation,
     DataGuardianState, DataCell
 )
 
+# ── Reward constants — strictly between 0 and 1 ───────────────
+REWARD_PERFECT      = 0.95   # correct action (not 1.0)
+REWARD_CLOSE_FLAG   = 0.30   # right category wrong type
+REWARD_DETECTED     = 0.50   # detected but needs fix
+REWARD_WRONG_FIX    = 0.40   # fix but wrong strategy
+REWARD_WRONG        = 0.05   # completely wrong (not 0.0)
+REWARD_CLEAN        = 0.95   # correctly marked clean (not 1.0)
+REWARD_FALSE_POS    = 0.05   # false positive (not 0.0)
+
 # ─────────────────────────────────────────────────────────────
 # DATASET 1 — Customer Orders (20 rows)
 # ─────────────────────────────────────────────────────────────
-
 CUSTOMER_DATASET = [
     {"customer_id": 1001, "name": "Alice Johnson",  "email": "alice@example.com",  "age": 29,           "purchase_amount": 149.99,  "signup_date": "2023-01-15"},
     {"customer_id": 1002, "name": "Bob Smith",      "email": "bob@example.com",    "age": 34,           "purchase_amount": None,    "signup_date": "2023-02-10"},
@@ -38,7 +48,7 @@ CUSTOMER_DATASET = [
     {"customer_id": 1009, "name": "Iris Patel",     "email": "iris@example.com",   "age": -5,           "purchase_amount": 55.00,   "signup_date": "2023-09-10"},
     {"customer_id": 1010, "name": "Jake Wilson",    "email": None,                 "age": 41,           "purchase_amount": 180.00,  "signup_date": "2023-10-05"},
     {"customer_id": 1011, "name": "Karen Zhang",    "email": "karen@example.com",  "age": 36,           "purchase_amount": 95.00,   "signup_date": "2023-11-18"},
-    {"customer_id": 1012, "name": "Leo Martinez",   "email": "leo@example.com",    "age": 29,           "purchase_amount": "$149.99","signup_date": "2023-12-01"},
+    {"customer_id": 1012, "name": "Leo Martinez",   "email": "leo@example.com",    "age": 29,           "purchase_amount": "$149",   "signup_date": "2023-12-01"},
     {"customer_id": 1013, "name": "Mia Thompson",   "email": "mia@example.com",    "age": 33,           "purchase_amount": 220.00,  "signup_date": "2099-01-01"},
     {"customer_id": 1014, "name": "   ",            "email": "nina@example.com",   "age": 28,           "purchase_amount": 310.00,  "signup_date": "2023-12-10"},
     {"customer_id": 1015, "name": "Omar Hassan",    "email": "omar@example.com",   "age": 44,           "purchase_amount": 175.00,  "signup_date": "2023-12-15"},
@@ -93,7 +103,6 @@ CUSTOMER_COLUMNS = {
 # ─────────────────────────────────────────────────────────────
 # DATASET 2 — Employee Records (10 rows)
 # ─────────────────────────────────────────────────────────────
-
 EMPLOYEE_DATASET = [
     {"emp_id": 2001, "full_name": "John Doe",       "department": "Engineering", "salary": 85000, "phone": "+1-555-0101", "join_date": "2020-01-15"},
     {"emp_id": 2002, "full_name": "Jane Smith",     "department": "Marketing",   "salary": None,  "phone": "+1-555-0102", "join_date": "2020-03-20"},
@@ -135,7 +144,6 @@ EMPLOYEE_COLUMNS = {
 
 
 def _build_cells(task_id: int):
-    """Build list of DataCell objects for the given task."""
     cells = []
     if task_id == 1:
         for ri, row in enumerate(CUSTOMER_DATASET[:4]):
@@ -177,10 +185,7 @@ def _build_cells(task_id: int):
 
 
 class DataGuardianEnvironment(Environment):
-    """
-    DataGuardian OpenEnv — Data Quality Checking Environment.
-    Inherits from openenv.core.env_server.Environment.
-    """
+    """DataGuardian OpenEnv — Data Quality Checking Environment."""
 
     def __init__(self):
         if OPENENV_AVAILABLE:
@@ -196,7 +201,6 @@ class DataGuardianEnvironment(Environment):
         self._task_id = 1
 
     def reset(self, task_id: int = 1) -> DataGuardianObservation:
-        """Reset environment and return initial observation."""
         self._task_id = task_id
         self._cells = _build_cells(task_id)
         self._step = 0
@@ -213,24 +217,21 @@ class DataGuardianEnvironment(Environment):
         return self._make_obs()
 
     def step(self, action: DataGuardianAction) -> DataGuardianObservation:
-        """Process action and return next observation with reward."""
         if self._done:
             raise RuntimeError("Episode done. Call reset() first.")
-
         cell = self._cells[self._step]
-        reward, _ = self._score(cell, action)
+        reward = self._score(cell, action)
         self._total_reward += reward
 
         if action.decision.startswith("flag_") and reward >= 0.8:
             self._issues_found += 1
         if action.decision.startswith("fix_") and reward >= 0.8:
             self._issues_fixed += 1
-        if reward == 0.0 and cell.issue_type is None:
+        if reward <= 0.1 and cell.issue_type is None:
             self._false_positives += 1
 
         self._step += 1
         self._done = self._step >= len(self._cells)
-
         self._state.step = self._step
         self._state.step_count = self._step
         self._state.total_reward = round(self._total_reward, 4)
@@ -243,21 +244,18 @@ class DataGuardianEnvironment(Environment):
 
     @property
     def state(self) -> DataGuardianState:
-        """Return current environment state."""
         total_issues = sum(1 for c in self._cells if c.issue_type)
         self._state.issues_found = self._issues_found
         self._state.issues_fixed = self._issues_fixed
         self._state.false_positives = self._false_positives
         self._state.accuracy = round(
-            self._issues_found / max(1, total_issues), 4
-        )
+            self._issues_found / max(1, total_issues), 4)
         self._state.false_positive_rate = round(
-            self._false_positives / max(1, self._step), 4
-        )
+            self._false_positives / max(1, self._step), 4)
         return self._state
 
     def _make_obs(self) -> DataGuardianObservation:
-        idx = min(self._step, len(self._cells) - 1)
+        idx  = min(self._step, len(self._cells) - 1)
         cell = self._cells[idx]
         total = len(self._cells)
         return DataGuardianObservation(
@@ -269,11 +267,14 @@ class DataGuardianEnvironment(Environment):
             issues_fixed_so_far=self._issues_fixed,
             false_positives_so_far=self._false_positives,
             step_number=self._step,
-            progress=round(self._step / total, 4) if total else 1.0,
+            progress=round(self._step / total, 4) if total else 0.99,
         )
 
-    def _score(self, cell: DataCell, action: DataGuardianAction):
-        """Score the agent's action against ground truth."""
+    def _score(self, cell: DataCell, action: DataGuardianAction) -> float:
+        """
+        Score action. Returns float STRICTLY between 0 and 1.
+        Never returns exactly 0.0 or 1.0 per hackathon spec.
+        """
         if cell.row_index >= 100:
             adj = cell.row_index - 100
             gt_flag = EMPLOYEE_FLAG_TRUTH.get((adj, cell.column))
@@ -287,23 +288,23 @@ class DataGuardianEnvironment(Environment):
 
         if self._task_id == 1:
             if not is_issue:
-                return (1.0, "mark_clean") if dec == "mark_clean" else (0.0, "mark_clean")
-            if dec == gt_flag:  return (1.0, gt_flag)
-            if dec.startswith("flag_"): return (0.3, gt_flag)
-            return (0.0, gt_flag)
+                return REWARD_CLEAN if dec == "mark_clean" else REWARD_FALSE_POS
+            if dec == gt_flag:           return REWARD_PERFECT
+            if dec.startswith("flag_"):  return REWARD_CLOSE_FLAG
+            return REWARD_WRONG
 
         elif self._task_id == 2:
             if not is_issue:
-                return (1.0, "mark_clean") if dec == "mark_clean" else (0.0, "mark_clean")
-            if dec == gt_fix:           return (1.0, gt_fix)
-            if dec.startswith("fix_"):  return (0.4, gt_fix)
-            if dec == gt_flag:          return (0.5, gt_fix)
-            return (0.0, gt_fix)
+                return REWARD_CLEAN if dec == "mark_clean" else REWARD_FALSE_POS
+            if dec == gt_fix:            return REWARD_PERFECT
+            if dec.startswith("fix_"):   return REWARD_WRONG_FIX
+            if dec == gt_flag:           return REWARD_DETECTED
+            return REWARD_WRONG
 
         else:
             if not is_issue:
-                return (1.0, "mark_clean") if dec == "mark_clean" else (0.0, "mark_clean")
-            if dec == gt_fix:           return (1.0, gt_fix)
-            if dec == gt_flag:          return (0.6, gt_fix)
-            if dec.startswith("fix_"):  return (0.3, gt_fix)
-            return (0.0, gt_fix)
+                return REWARD_CLEAN if dec == "mark_clean" else REWARD_FALSE_POS
+            if dec == gt_fix:            return REWARD_PERFECT
+            if dec == gt_flag:           return REWARD_DETECTED
+            if dec.startswith("fix_"):   return REWARD_WRONG_FIX
+            return REWARD_WRONG
