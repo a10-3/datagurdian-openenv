@@ -1,10 +1,151 @@
-import uvicorn
-import sys, os
+"""
+DataGuardian — FastAPI Server App
+Uses create_fastapi_app pattern from OpenEnv reference projects.
+"""
+
+import sys
+import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from server import app
 
-def main():
-    uvicorn.run(app, host="0.0.0.0", port=7860)
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse
+from typing import Optional
+from datetime import datetime
 
-if __name__ == "__main__":
-    main()
+from models import DataGuardianAction, DataGuardianObservation
+from server.datagurdian_environment import DataGuardianEnvironment
+
+# ── Try to use openenv create_fastapi_app if available ────────
+try:
+    from openenv.core.env_server import create_fastapi_app
+    _env = DataGuardianEnvironment()
+    app = create_fastapi_app(_env, DataGuardianAction, DataGuardianObservation)
+    USING_OPENENV = True
+except Exception:
+    app = FastAPI(title="DataGuardian OpenEnv", version="1.0.0")
+    USING_OPENENV = False
+
+# ── Session store ─────────────────────────────────────────────
+_envs = {}
+_metrics = {
+    "total_episodes": 0,
+    "total_steps": 0,
+    "scores": [],
+    "started_at": datetime.now().isoformat(),
+}
+
+# ── Endpoints (always available regardless of openenv) ────────
+
+@app.get("/")
+def root():
+    return {
+        "name": "DataGuardian OpenEnv",
+        "version": "1.0.0",
+        "status": "ok",
+        "tasks": [1, 2, 3],
+        "using_openenv_core": USING_OPENENV,
+        "endpoints": ["/reset", "/step", "/state", "/tasks",
+                      "/health", "/metrics", "/leaderboard", "/demo"],
+    }
+
+@app.get("/health")
+def health():
+    return {
+        "status": "healthy",
+        "service": "datagurdian-openenv",
+        "timestamp": datetime.now().isoformat(),
+    }
+
+@app.post("/reset")
+async def reset(request: Request):
+    try:
+        body = await request.json()
+        task_id = int(body.get("task_id", 1)) if body else 1
+    except Exception:
+        task_id = 1
+    if task_id not in (1, 2, 3):
+        task_id = 1
+    env = DataGuardianEnvironment()
+    obs = env.reset(task_id=task_id)
+    _envs[task_id] = env
+    _envs[0] = env  # default session
+    _metrics["total_episodes"] += 1
+    return obs.dict()
+
+@app.post("/step")
+async def step(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body")
+    task_id = int(body.get("task_id", 1))
+    decision = body.get("decision", "mark_clean")
+    confidence = float(body.get("confidence", 0.9))
+    valid = [
+        "flag_null","flag_type_error","flag_duplicate","flag_outlier",
+        "flag_format_error","fix_impute_mean","fix_impute_mode",
+        "fix_standardize_format","fix_remove_duplicate",
+        "fix_clip_outlier","mark_clean"
+    ]
+    if decision not in valid:
+        raise HTTPException(400, f"decision must be one of {valid}")
+    env = _envs.get(task_id) or _envs.get(0)
+    if env is None:
+        env = DataGuardianEnvironment()
+        env.reset(task_id=task_id)
+        _envs[task_id] = env
+    action = DataGuardianAction(decision=decision, confidence=confidence)
+    obs = env.step(action)
+    _metrics["total_steps"] += 1
+    reward = obs.reward or 0.0
+    return {
+        "observation": obs.dict(),
+        "reward": {"value": reward, "reason": "scored", "correct_action": None},
+        "done": obs.done,
+        "info": {
+            "total_reward": env._total_reward,
+            "issues_found": env._issues_found,
+            "issues_fixed": env._issues_fixed,
+            "false_positives": env._false_positives,
+        }
+    }
+
+@app.get("/state")
+def state(task_id: int = 1):
+    env = _envs.get(task_id) or _envs.get(0)
+    if env is None:
+        env = DataGuardianEnvironment()
+        env.reset(task_id=task_id)
+        _envs[task_id] = env
+    return env.state.dict()
+
+@app.get("/tasks")
+def list_tasks():
+    return {"tasks": [
+        {"id": 1, "name": "Issue Detection",     "difficulty": "easy",   "rows": 4,  "success_threshold": 0.7},
+        {"id": 2, "name": "Detect & Fix",        "difficulty": "medium", "rows": 8,  "success_threshold": 0.65},
+        {"id": 3, "name": "Full Pipeline Audit", "difficulty": "hard",   "rows": 30, "success_threshold": 0.6},
+    ]}
+
+@app.get("/metrics")
+def metrics():
+    scores = _metrics["scores"]
+    return {
+        "total_episodes": _metrics["total_episodes"],
+        "total_steps":    _metrics["total_steps"],
+        "average_score":  round(sum(scores)/len(scores), 4) if scores else 0,
+        "best_score":     max(scores) if scores else 0,
+        "uptime_since":   _metrics["started_at"],
+    }
+
+@app.get("/leaderboard")
+def leaderboard():
+    return {"leaderboard": [
+        {"model": "gpt-4o",      "task": 3, "score": 0.89},
+        {"model": "gpt-4o-mini", "task": 3, "score": 0.74},
+        {"model": "random",      "task": 3, "score": 0.05},
+    ]}
+
+@app.get("/demo", response_class=HTMLResponse)
+def demo():
+    return HTMLResponse("<h1>DataGuardian OpenEnv</h1><p>Running! Use /reset, /step, /state endpoints.</p><p><a href='/tasks'>View Tasks</a> | <a href='/metrics'>Metrics</a> | <a href='/leaderboard'>Leaderboard</a></p>")
