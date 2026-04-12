@@ -267,7 +267,7 @@ class DataGuardianEnvironment(Environment):
             issues_fixed_so_far=self._issues_fixed,
             false_positives_so_far=self._false_positives,
             step_number=self._step,
-            progress=round(self._step / total, 4) if total else 0.99,
+            progress=max(0.0001, min(0.9999, round(self._step / total, 4))) if total else 0.9999,
         )
 
     def _score(self, cell: DataCell, action: DataGuardianAction) -> float:
