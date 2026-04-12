@@ -26,11 +26,11 @@ _ISSUES = {
 
 def _clamp(v: float) -> float:
     """Strictly between 0 and 1. Never 0.0 or 1.0."""
-    if v <= 0.0: return 0.15
-    if v >= 1.0: return 0.85
-    v = round(v, 4)
-    if v <= 0.0: return 0.15
-    if v >= 1.0: return 0.85
+    if v <= 0.0: return 0.01
+    if v >= 1.0: return 0.99
+    v = round(v, 6)
+    if v <= 0.0: return 0.01
+    if v >= 1.0: return 0.99
     return v
 
 
