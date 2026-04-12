@@ -43,7 +43,7 @@ def _clamp(val) -> float:
         return 0.01
     if v >= 1.0:
         return 0.99
-    return round(v, 4)
+    return round(v, 6)
 
 
 @app.get("/")
