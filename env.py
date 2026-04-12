@@ -296,7 +296,7 @@ class DataGuardianEnv:
             self._issues_found += 1
         if action.decision.startswith("fix_") and reward.value >= 0.8:
             self._issues_fixed += 1
-        if reward.value == 0.0 and cell.issue_type is None:
+        if reward.value <= 0.2 and cell.issue_type is None:
             self._false_positives += 1
 
         self._step += 1
@@ -337,7 +337,7 @@ class DataGuardianEnv:
             issues_fixed_so_far=self._issues_fixed,
             false_positives_so_far=self._false_positives,
             step_number=self._step,
-            progress=round(self._step / total, 4) if total else 1.0,
+            progress=round(self._step / total, 4) if total else 0.99,
         )
 
     def _score_action(self, cell: DataCell, action: Action):
@@ -357,39 +357,39 @@ class DataGuardianEnv:
         if self.task_id == 1:
             if not is_issue:
                 if dec == "mark_clean":
-                    return Reward(value=1.0, reason="Correct — cell is clean.", correct_action="mark_clean"), "mark_clean"
-                return Reward(value=0.0, reason=f"False positive — cell is clean but flagged as {dec}.", correct_action="mark_clean"), "mark_clean"
+                    return Reward(value=0.85, reason="Correct — cell is clean.", correct_action="mark_clean"), "mark_clean"
+                return Reward(value=0.15, reason=f"False positive — cell is clean but flagged as {dec}.", correct_action="mark_clean"), "mark_clean"
             else:
                 if dec == gt_flag:
-                    return Reward(value=1.0, reason=f"Perfect detection: {dec}.", correct_action=gt_flag), gt_flag
+                    return Reward(value=0.85, reason=f"Perfect detection: {dec}.", correct_action=gt_flag), gt_flag
                 elif dec.startswith("flag_"):
-                    return Reward(value=0.3, reason=f"Issue detected but wrong type. Expected {gt_flag}.", correct_action=gt_flag), gt_flag
-                return Reward(value=0.0, reason=f"Missed issue. Expected {gt_flag}.", correct_action=gt_flag), gt_flag
+                    return Reward(value=0.30, reason=f"Issue detected but wrong type. Expected {gt_flag}.", correct_action=gt_flag), gt_flag
+                return Reward(value=0.15, reason=f"Missed issue. Expected {gt_flag}.", correct_action=gt_flag), gt_flag
 
         elif self.task_id == 2:
             if not is_issue:
                 if dec == "mark_clean":
-                    return Reward(value=1.0, reason="Correct — cell is clean.", correct_action="mark_clean"), "mark_clean"
-                return Reward(value=0.0, reason="False positive fix on clean cell.", correct_action="mark_clean"), "mark_clean"
+                    return Reward(value=0.85, reason="Correct — cell is clean.", correct_action="mark_clean"), "mark_clean"
+                return Reward(value=0.15, reason="False positive fix on clean cell.", correct_action="mark_clean"), "mark_clean"
             else:
                 if dec == gt_fix:
-                    return Reward(value=1.0, reason=f"Perfect fix: {dec}.", correct_action=gt_fix), gt_fix
+                    return Reward(value=0.85, reason=f"Perfect fix: {dec}.", correct_action=gt_fix), gt_fix
                 elif dec.startswith("fix_"):
-                    return Reward(value=0.4, reason=f"Fix applied but not optimal. Expected {gt_fix}.", correct_action=gt_fix), gt_fix
+                    return Reward(value=0.40, reason=f"Fix applied but not optimal. Expected {gt_fix}.", correct_action=gt_fix), gt_fix
                 elif dec == gt_flag:
-                    return Reward(value=0.5, reason="Correct detection but Task 2 requires fixing.", correct_action=gt_fix), gt_fix
-                return Reward(value=0.0, reason=f"Wrong action. Expected {gt_fix}.", correct_action=gt_fix), gt_fix
+                    return Reward(value=0.50, reason="Correct detection but Task 2 requires fixing.", correct_action=gt_fix), gt_fix
+                return Reward(value=0.15, reason=f"Wrong action. Expected {gt_fix}.", correct_action=gt_fix), gt_fix
 
         else:  # Task 3
             if not is_issue:
                 if dec == "mark_clean":
-                    return Reward(value=1.0, reason="Correct — cell is clean.", correct_action="mark_clean"), "mark_clean"
-                return Reward(value=0.0, reason="False positive on clean cell.", correct_action="mark_clean"), "mark_clean"
+                    return Reward(value=0.85, reason="Correct — cell is clean.", correct_action="mark_clean"), "mark_clean"
+                return Reward(value=0.15, reason="False positive on clean cell.", correct_action="mark_clean"), "mark_clean"
             else:
                 if dec == gt_fix:
-                    return Reward(value=1.0, reason=f"Full pipeline correct: {dec}.", correct_action=gt_fix), gt_fix
+                    return Reward(value=0.85, reason=f"Full pipeline correct: {dec}.", correct_action=gt_fix), gt_fix
                 elif dec == gt_flag:
-                    return Reward(value=0.6, reason="Correct detection but Task 3 requires fix too.", correct_action=gt_fix), gt_fix
+                    return Reward(value=0.60, reason="Correct detection but Task 3 requires fix too.", correct_action=gt_fix), gt_fix
                 elif dec.startswith("fix_"):
-                    return Reward(value=0.3, reason=f"Fix applied but wrong strategy. Best: {gt_fix}.", correct_action=gt_fix), gt_fix
-                return Reward(value=0.0, reason=f"Missed. Expected {gt_fix}.", correct_action=gt_fix), gt_fix
+                    return Reward(value=0.30, reason=f"Fix applied but wrong strategy. Best: {gt_fix}.", correct_action=gt_fix), gt_fix
+                return Reward(value=0.15, reason=f"Missed. Expected {gt_fix}.", correct_action=gt_fix), gt_fix
